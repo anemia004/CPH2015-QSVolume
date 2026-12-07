@@ -5,24 +5,30 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Resources;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PorterDuff;
+import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.RelativeLayout;
 import android.widget.SeekBar;
 
@@ -37,20 +43,22 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
     private static final String TAG = "QSVolumeCPH2015";
     private static final String LOG_PREFIX = "QSVolumeCPH2015: ";
     private static final String SYSUI_PKG = "com.android.systemui";
-    private static final String VOLUME_ROW_TAG = "qsvolume_row_v4";
-    private static final String VOLUME_SEEK_TAG = "qsvolume_seek_v4";
-    private static final String VOLUME_ICON_TAG = "qsvolume_icon_v4";
-    private static final String VOLUME_MUTE_TAG = "qsvolume_mute_v4";
+    private static final String VOLUME_ROW_TAG = "qsvolume_row_v5";
+    private static final String VOLUME_PILL_TAG = "qsvolume_pill_v5";
+    private static final String VOLUME_ICON_TAG = "qsvolume_icon_v5";
+    private static final String VOLUME_MUTE_TAG = "qsvolume_mute_v5";
 
     private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
     private static final String ACTION_STREAM_MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION";
     private static final String EXTRA_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE";
+    private static final String EXTRA_STREAM_VALUE = "android.media.EXTRA_VOLUME_STREAM_VALUE";
 
     private int origBottomHeightPx = -1;
     private int origBrightnessTopPx = -1;
     private int origBrightnessHeightPx = -1;
     private int extraHeightPx = 0;
     private int lastNonZeroVolume = 5;
+    private Boolean lastMutedUiState = null;
 
     private void logMsg(String msg) {
         Log.i(TAG, msg);
@@ -123,7 +131,6 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
 
         int qsBottomId = res.getIdentifier("qs_bottom", "id", SYSUI_PKG);
         int qsBrightnessId = res.getIdentifier("qs_brightness", "id", SYSUI_PKG);
-        int sliderContainerId = res.getIdentifier("slider_container", "id", SYSUI_PKG);
         int sliderId = res.getIdentifier("slider", "id", SYSUI_PKG);
 
         View qsBottomView = qsBottomId != 0 ? qsContainer.findViewById(qsBottomId) : null;
@@ -140,11 +147,10 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             return;
         }
 
-        // Exact ColorOS 6 metrics verified from CPH2015 qs_open.xml (density=2.0)
-        int defaultBottomH = dp(density, 61);      // 122px
-        int defaultBrightTop = dp(density, 21);    // 42px (clears qs_drag_handle_view [898..906])
-        int defaultBrightH = dp(density, 40);      // 80px
-        int gapPx = dp(density, 6);                // 12px vertical gap between brightness & volume
+        int defaultBottomH = dp(density, 61);
+        int defaultBrightTop = dp(density, 21);
+        int defaultBrightH = dp(density, 40);
+        int gapPx = dp(density, 6);
 
         ViewGroup.LayoutParams bottomLp = qsBottom.getLayoutParams();
         if (origBottomHeightPx <= 0) {
@@ -165,7 +171,6 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
 
         extraHeightPx = origBrightnessHeightPx + gapPx;
 
-        // Keep qs_brightness locked at its original top position inside qs_bottom
         if (brightLp instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) brightLp;
             flp.gravity = Gravity.TOP;
@@ -174,23 +179,19 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             qsBrightnessView.setLayoutParams(flp);
         }
 
-        // Build clean standard Android hierarchy matching qs_brightness bounds pixel-for-pixel:
-        // Outer LinearLayout: [0,1032][720,1112]
         final LinearLayout outerRow = new LinearLayout(context);
         outerRow.setTag(VOLUME_ROW_TAG);
         outerRow.setOrientation(LinearLayout.HORIZONTAL);
         outerRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        // Inner RelativeLayout: [34,1032][686,1112] (matches brightness_slider [34..686])
         final RelativeLayout innerRow = new RelativeLayout(context);
         LinearLayout.LayoutParams innerLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, origBrightnessHeightPx
         );
-        innerLp.setMarginStart(dp(density, 17));   // 34px
-        innerLp.setMarginEnd(dp(density, 17));     // 34px
+        innerLp.setMarginStart(dp(density, 17));
+        innerLp.setMarginEnd(dp(density, 17));
         outerRow.addView(innerRow, innerLp);
 
-        // Right-side circular Mute/Unmute button: [588,1032][668,1112] (matches brightness_auto_icon [588..668])
         final int muteBtnId = View.generateViewId();
         final ImageButton muteButton = new ImageButton(context);
         muteButton.setId(muteBtnId);
@@ -199,7 +200,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         muteButton.setClickable(true);
         muteButton.setFocusable(true);
         muteButton.setContentDescription("Toggle media mute");
-        int btnPad = dp(density, 11);              // 22px padding -> 36px icon inside 80px circle
+        int btnPad = dp(density, 11);
         muteButton.setPadding(btnPad, btnPad, btnPad, btnPad);
 
         RelativeLayout.LayoutParams muteLp = new RelativeLayout.LayoutParams(
@@ -207,135 +208,73 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         );
         muteLp.addRule(RelativeLayout.ALIGN_PARENT_END);
         muteLp.addRule(RelativeLayout.CENTER_VERTICAL);
-        muteLp.setMarginEnd(dp(density, 9));       // 686 - 18 = 668, 668 - 80 = 588
+        muteLp.setMarginEnd(dp(density, 9));
         innerRow.addView(muteButton, muteLp);
 
-        // Slider container: [34,1032][572,1112] (matches slider_container [34..572])
-        final FrameLayout sliderContainer = new FrameLayout(context);
-        View origSliderContainer = sliderContainerId != 0 ? qsBrightnessView.findViewById(sliderContainerId) : null;
-        if (origSliderContainer != null) {
-            if (origSliderContainer.getBackground() != null
-                    && origSliderContainer.getBackground().getConstantState() != null) {
-                sliderContainer.setBackground(
-                        origSliderContainer.getBackground().getConstantState().newDrawable().mutate()
-                );
-            }
-            sliderContainer.setPadding(
-                    origSliderContainer.getPaddingLeft(),
-                    origSliderContainer.getPaddingTop(),
-                    origSliderContainer.getPaddingRight(),
-                    origSliderContainer.getPaddingBottom()
-            );
-        }
-
-        RelativeLayout.LayoutParams scLp = new RelativeLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-        );
-        scLp.addRule(RelativeLayout.START_OF, muteBtnId);
-        scLp.setMarginEnd(dp(density, 8));         // 588 - 16 = 572
-        innerRow.addView(sliderContainer, scLp);
-
-        // Pure standard Android SeekBar: [52,1032][572,1112] (matches brightness slider [52..572])
-        final SeekBar volumeSeekBar = new SeekBar(context);
-        volumeSeekBar.setTag(VOLUME_SEEK_TAG);
-        volumeSeekBar.setContentDescription("Media volume");
-        volumeSeekBar.setEnabled(true);
-        volumeSeekBar.setClickable(true);
-        volumeSeekBar.setFocusable(true);
+        final VolumePillSlider pillSlider = new VolumePillSlider(context);
+        pillSlider.setTag(VOLUME_PILL_TAG);
+        pillSlider.setContentDescription("Media volume");
 
         View origSliderView = sliderId != 0 ? qsBrightnessView.findViewById(sliderId) : null;
         if (origSliderView instanceof SeekBar) {
-            cloneNativeSeekBarStyle((SeekBar) origSliderView, volumeSeekBar);
+            SeekBar bSeek = (SeekBar) origSliderView;
+            Drawable pd = bSeek.getProgressDrawable();
+            Drawable clonedPd = (pd != null && pd.getConstantState() != null)
+                    ? pd.getConstantState().newDrawable().mutate() : null;
+            int maxDrawH = 0;
+            try {
+                maxDrawH = XposedHelpers.getIntField(bSeek, "mMaxHeight");
+            } catch (Throwable ignored) {
+            }
+            pillSlider.setNativeStyle(
+                    clonedPd,
+                    bSeek.getPaddingLeft(),
+                    bSeek.getPaddingTop(),
+                    bSeek.getPaddingRight(),
+                    bSeek.getPaddingBottom(),
+                    maxDrawH
+            );
         }
 
-        FrameLayout.LayoutParams seekLp = new FrameLayout.LayoutParams(
+        RelativeLayout.LayoutParams pillLp = new RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         );
-        seekLp.setMarginStart(dp(density, 9));     // 34 + 18 = 52
-        seekLp.gravity = Gravity.CENTER_VERTICAL;
-        sliderContainer.addView(volumeSeekBar, seekLp);
+        pillLp.addRule(RelativeLayout.START_OF, muteBtnId);
+        pillLp.setMarginStart(dp(density, 9));
+        pillLp.setMarginEnd(dp(density, 8));
+        innerRow.addView(pillSlider, pillLp);
 
-        // Left speaker icon inside pill: [90,1057][120,1087] (30x30px, center X=105 matching brightness_icon [90..120])
         final ImageView volumeIcon = new ImageView(context);
         volumeIcon.setTag(VOLUME_ICON_TAG);
         volumeIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         volumeIcon.setClickable(false);
         volumeIcon.setFocusable(false);
 
-        int iconSizePx = dp(density, 15);          // 30px (exact match to brightness_icon 30x30)
+        int iconSizePx = dp(density, 15);
         RelativeLayout.LayoutParams iconLp = new RelativeLayout.LayoutParams(iconSizePx, iconSizePx);
         iconLp.addRule(RelativeLayout.CENTER_VERTICAL);
-        iconLp.setMarginStart(dp(density, 28));    // 34 + 56 = 90..120 (center X = 105)
+        iconLp.setMarginStart(dp(density, 28));
         innerRow.addView(volumeIcon, iconLp);
 
-        // Wire live STREAM_MUSIC control
         final int maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
         final int initVol = getEffectiveMediaVolume(audioManager);
         if (initVol > 0) {
             lastNonZeroVolume = initVol;
         }
 
-        volumeSeekBar.setMax(maxVol);
-        volumeSeekBar.setProgress(initVol);
-        updateVolumeVisuals(context, res, volumeIcon, muteButton, initVol);
+        pillSlider.setMaxVol(maxVol);
+        pillSlider.setVolumeImmediate(initVol);
+        lastMutedUiState = null;
+        updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, initVol);
 
-        final boolean[] isUserDragging = new boolean[] { false };
-        final int[] lastAppliedVol = new int[] { initVol };
-
-        volumeSeekBar.setOnTouchListener(new View.OnTouchListener() {
+        pillSlider.setOnVolumeChangeListener(new VolumePillSlider.OnVolumeChangeListener() {
             @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                int action = event.getActionMasked();
-                if (action == MotionEvent.ACTION_DOWN) {
-                    isUserDragging[0] = true;
-                    disallowInterceptUpwards(v, true);
-                    logMsg("SEEK_TOUCH_DOWN x=" + event.getX());
-                } else if (action == MotionEvent.ACTION_MOVE) {
-                    isUserDragging[0] = true;
-                    disallowInterceptUpwards(v, true);
-                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                    isUserDragging[0] = false;
-                    disallowInterceptUpwards(v, false);
+            public void onVolumeChanged(int vol, boolean isFinal) {
+                if (vol > 0) {
+                    lastNonZeroVolume = vol;
                 }
-                return false;
-            }
-        });
-
-        volumeSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                if (progress > 0) {
-                    lastNonZeroVolume = progress;
-                }
-                updateVolumeVisuals(context, res, volumeIcon, muteButton, progress);
-                if (fromUser && progress != lastAppliedVol[0]) {
-                    lastAppliedVol[0] = progress;
-                    applyMediaVolume(audioManager, progress);
-                    logMsg("SLIDER_SET_VOL -> " + progress + "/" + maxVol);
-                }
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar seekBar) {
-                isUserDragging[0] = true;
-                disallowInterceptUpwards(seekBar, true);
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {
-                isUserDragging[0] = false;
-                disallowInterceptUpwards(seekBar, false);
-                int target = seekBar.getProgress();
-                if (target > 0) {
-                    lastNonZeroVolume = target;
-                }
-                lastAppliedVol[0] = target;
-                applyMediaVolume(audioManager, target);
-                int actual = getEffectiveMediaVolume(audioManager);
-                if (seekBar.getProgress() != actual) {
-                    seekBar.setProgress(actual);
-                }
-                updateVolumeVisuals(context, res, volumeIcon, muteButton, actual);
+                applyMediaVolume(audioManager, vol);
+                updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, vol);
             }
         });
 
@@ -343,49 +282,44 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             @Override
             public void onClick(View v) {
                 int cur = getEffectiveMediaVolume(audioManager);
+                int target;
                 if (cur > 0) {
                     lastNonZeroVolume = cur;
-                    lastAppliedVol[0] = 0;
-                    applyMediaVolume(audioManager, 0);
-                    volumeSeekBar.setProgress(0);
-                    updateVolumeVisuals(context, res, volumeIcon, muteButton, 0);
-                    logMsg("MUTE_TOGGLE -> muted (saved=" + lastNonZeroVolume + ")");
+                    target = 0;
                 } else {
-                    int restore = (lastNonZeroVolume > 0) ? lastNonZeroVolume : Math.max(1, maxVol / 2);
-                    lastAppliedVol[0] = restore;
-                    applyMediaVolume(audioManager, restore);
-                    volumeSeekBar.setProgress(restore);
-                    updateVolumeVisuals(context, res, volumeIcon, muteButton, restore);
-                    logMsg("MUTE_TOGGLE -> restored=" + restore);
+                    target = (lastNonZeroVolume > 0) ? lastNonZeroVolume : Math.max(1, maxVol / 2);
                 }
+                pillSlider.markSettling(300L);
+                applyMediaVolume(audioManager, target);
+                pillSlider.setVolumeImmediate(target);
+                updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, target);
             }
         });
 
-        // Two-way sync with hardware volume buttons and mute state
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         final BroadcastReceiver volReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context ctx, Intent intent) {
-                if (isUserDragging[0]) {
+                if (pillSlider.isDraggingOrSettling()) {
                     return;
                 }
                 String act = intent.getAction();
                 if (ACTION_VOLUME_CHANGED.equals(act) || ACTION_STREAM_MUTE_CHANGED.equals(act)) {
                     int stream = intent.getIntExtra(EXTRA_STREAM_TYPE, -1);
                     if (stream == AudioManager.STREAM_MUSIC) {
-                        final int newVol = getEffectiveMediaVolume(audioManager);
+                        int extraVal = ACTION_VOLUME_CHANGED.equals(act)
+                                ? intent.getIntExtra(EXTRA_STREAM_VALUE, -1) : -1;
+                        final int newVol = (extraVal >= 0 && !audioManager.isStreamMute(AudioManager.STREAM_MUSIC))
+                                ? extraVal : getEffectiveMediaVolume(audioManager);
                         if (newVol > 0) {
                             lastNonZeroVolume = newVol;
                         }
                         mainHandler.post(new Runnable() {
                             @Override
                             public void run() {
-                                if (!isUserDragging[0]) {
-                                    lastAppliedVol[0] = newVol;
-                                    if (volumeSeekBar.getProgress() != newVol) {
-                                        volumeSeekBar.setProgress(newVol);
-                                    }
-                                    updateVolumeVisuals(context, res, volumeIcon, muteButton, newVol);
+                                if (!pillSlider.isDraggingOrSettling()) {
+                                    pillSlider.setVolumeImmediate(newVol);
+                                    updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, newVol);
                                 }
                             }
                         });
@@ -410,9 +344,8 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                         if (latest > 0) {
                             lastNonZeroVolume = latest;
                         }
-                        lastAppliedVol[0] = latest;
-                        volumeSeekBar.setProgress(latest);
-                        updateVolumeVisuals(context, res, volumeIcon, muteButton, latest);
+                        pillSlider.setVolumeImmediate(latest);
+                        updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, latest);
                     } catch (Throwable t) {
                         logMsg("registerReceiver error: " + t);
                     }
@@ -440,44 +373,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         qsBottom.addView(outerRow, rowLp);
         ensureBottomHeight(qsContainer);
 
-        logMsg("v4 Injected! maxVol=" + maxVol + " initVol=" + initVol
-                + " origBottomH=" + origBottomHeightPx + " extraH=" + extraHeightPx);
-    }
-
-    private void cloneNativeSeekBarStyle(SeekBar src, SeekBar dst) {
-        Drawable pd = src.getProgressDrawable();
-        if (pd != null && pd.getConstantState() != null) {
-            dst.setProgressDrawable(pd.getConstantState().newDrawable().mutate());
-        }
-        Drawable td = src.getThumb();
-        if (td != null && td.getConstantState() != null) {
-            dst.setThumb(td.getConstantState().newDrawable().mutate());
-        } else {
-            dst.setThumb(null);
-        }
-        Drawable bg = src.getBackground();
-        if (bg != null && bg.getConstantState() != null) {
-            dst.setBackground(bg.getConstantState().newDrawable().mutate());
-        } else {
-            dst.setBackground(null);
-        }
-
-        dst.setThumbOffset(src.getThumbOffset());
-        dst.setSplitTrack(src.getSplitTrack());
-        dst.setPadding(
-                src.getPaddingLeft(), src.getPaddingTop(),
-                src.getPaddingRight(), src.getPaddingBottom()
-        );
-
-        // Copy Android 9 ProgressBar internal height/width bounds so thick pill drawable isn't squished
-        String[] pbFields = new String[] { "mMinHeight", "mMaxHeight", "mMinWidth", "mMaxWidth" };
-        for (String field : pbFields) {
-            try {
-                int val = XposedHelpers.getIntField(src, field);
-                XposedHelpers.setIntField(dst, field, val);
-            } catch (Throwable ignored) {
-            }
-        }
+        logMsg("v5 Injected! maxVol=" + maxVol + " initVol=" + initVol);
     }
 
     private void applyMediaVolume(AudioManager am, int targetVol) {
@@ -559,30 +455,43 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             }
             row.setAlpha(0f);
         } else {
-            if (row.getVisibility() != View.VISIBLE) {
+            boolean justOpened = (row.getVisibility() != View.VISIBLE);
+            if (justOpened) {
                 row.setVisibility(View.VISIBLE);
-                AudioManager am = (AudioManager) qsContainer.getContext().getSystemService(Context.AUDIO_SERVICE);
-                View seek = qsContainer.findViewWithTag(VOLUME_SEEK_TAG);
-                View icon = qsContainer.findViewWithTag(VOLUME_ICON_TAG);
-                View mute = qsContainer.findViewWithTag(VOLUME_MUTE_TAG);
-                if (am != null && seek instanceof SeekBar) {
-                    int vol = getEffectiveMediaVolume(am);
-                    if (vol > 0) {
-                        lastNonZeroVolume = vol;
-                    }
-                    ((SeekBar) seek).setProgress(vol);
-                    updateVolumeVisuals(
-                            qsContainer.getContext(),
-                            qsContainer.getResources(),
-                            (icon instanceof ImageView) ? (ImageView) icon : null,
-                            (mute instanceof ImageButton) ? (ImageButton) mute : null,
-                            vol
-                    );
-                }
+            }
+            if (justOpened || expansion >= 0.99f) {
+                syncFromAudioManager(qsContainer);
             }
             float alpha = Math.min(1f, Math.max(0f, (expansion - 0.25f) / 0.55f));
             row.setAlpha(alpha);
         }
+    }
+
+    private void syncFromAudioManager(ViewGroup qsContainer) {
+        View pillView = qsContainer.findViewWithTag(VOLUME_PILL_TAG);
+        if (!(pillView instanceof VolumePillSlider)) return;
+        VolumePillSlider pill = (VolumePillSlider) pillView;
+        if (pill.isDraggingOrSettling()) return;
+
+        AudioManager am = (AudioManager) qsContainer.getContext().getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return;
+
+        int vol = getEffectiveMediaVolume(am);
+        if (vol > 0) {
+            lastNonZeroVolume = vol;
+        }
+        if (pill.getCurrentVol() != vol) {
+            pill.setVolumeImmediate(vol);
+        }
+        View icon = qsContainer.findViewWithTag(VOLUME_ICON_TAG);
+        View mute = qsContainer.findViewWithTag(VOLUME_MUTE_TAG);
+        updateVolumeVisualsIfNeeded(
+                qsContainer.getContext(),
+                qsContainer.getResources(),
+                (icon instanceof ImageView) ? (ImageView) icon : null,
+                (mute instanceof ImageButton) ? (ImageButton) mute : null,
+                vol
+        );
     }
 
     private int getEffectiveMediaVolume(AudioManager am) {
@@ -600,11 +509,17 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {
         }
-        return Color.parseColor("#10C569"); // ColorOS 6 default green accent
+        return Color.parseColor("#10C569");
     }
 
-    private void updateVolumeVisuals(Context context, Resources res, ImageView leftIcon, ImageButton muteBtn, int vol) {
+    private void updateVolumeVisualsIfNeeded(
+            Context context, Resources res, ImageView leftIcon, ImageButton muteBtn, int vol) {
         boolean muted = (vol <= 0);
+        if (lastMutedUiState != null && lastMutedUiState == muted) {
+            return;
+        }
+        lastMutedUiState = muted;
+
         int iconOnId = res.getIdentifier("ic_volume_media", "drawable", SYSUI_PKG);
         int iconMuteId = res.getIdentifier("ic_volume_media_mute", "drawable", SYSUI_PKG);
 
@@ -634,17 +549,180 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         }
     }
 
-    private void disallowInterceptUpwards(View v, boolean disallow) {
-        ViewGroup parent = (v.getParent() instanceof ViewGroup) ? (ViewGroup) v.getParent() : null;
-        int depth = 0;
-        while (parent != null && depth < 6) {
-            parent.requestDisallowInterceptTouchEvent(disallow);
-            parent = (parent.getParent() instanceof ViewGroup) ? (ViewGroup) parent.getParent() : null;
-            depth++;
-        }
-    }
-
     private int dp(float density, int dpValue) {
         return Math.round(dpValue * density);
+    }
+
+    private static final class VolumePillSlider extends View {
+
+        interface OnVolumeChangeListener {
+            void onVolumeChanged(int vol, boolean isFinal);
+        }
+
+        private final Paint fallbackBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fallbackFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF pillRect = new RectF();
+        private final Path clipPath = new Path();
+
+        private Drawable progressDrawable;
+        private int padL, padT, padR, padB, maxDrawHeight;
+        private int maxVol = 16;
+        private int currentVol = 5;
+        private float visualFraction = 0f;
+        private boolean dragging = false;
+        private long ignoreBroadcastUntilMs = 0L;
+        private OnVolumeChangeListener listener;
+
+        VolumePillSlider(Context context) {
+            super(context);
+            setClickable(true);
+            setFocusable(true);
+            fallbackBgPaint.setColor(Color.parseColor("#26808080"));
+            fallbackFillPaint.setColor(Color.WHITE);
+        }
+
+        void setNativeStyle(Drawable pd, int pL, int pT, int pR, int pB, int maxH) {
+            if (pd != null) {
+                pd.setCallback(null);
+            }
+            this.progressDrawable = pd;
+            this.padL = Math.max(0, pL);
+            this.padT = Math.max(0, pT);
+            this.padR = Math.max(0, pR);
+            this.padB = Math.max(0, pB);
+            this.maxDrawHeight = maxH;
+            invalidate();
+        }
+
+        void setMaxVol(int max) {
+            this.maxVol = Math.max(1, max);
+        }
+
+        int getCurrentVol() {
+            return currentVol;
+        }
+
+        void setOnVolumeChangeListener(OnVolumeChangeListener l) {
+            this.listener = l;
+        }
+
+        void setVolumeImmediate(int vol) {
+            int clamped = Math.max(0, Math.min(maxVol, vol));
+            this.currentVol = clamped;
+            this.visualFraction = clamped / (float) maxVol;
+            invalidate();
+        }
+
+        void markSettling(long durationMs) {
+            this.ignoreBroadcastUntilMs = SystemClock.uptimeMillis() + durationMs;
+        }
+
+        boolean isDraggingOrSettling() {
+            return dragging || SystemClock.uptimeMillis() < ignoreBroadcastUntilMs;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                dragging = true;
+                lockParentTouch(true);
+                handleTouchX(event.getX(), false);
+                return true;
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                dragging = true;
+                lockParentTouch(true);
+                handleTouchX(event.getX(), false);
+                return true;
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                handleTouchX(event.getX(), true);
+                dragging = false;
+                ignoreBroadcastUntilMs = SystemClock.uptimeMillis() + 300L;
+                lockParentTouch(false);
+                visualFraction = currentVol / (float) maxVol;
+                invalidate();
+                return true;
+            }
+            return super.onTouchEvent(event);
+        }
+
+        private void handleTouchX(float x, boolean isFinal) {
+            int w = getWidth();
+            if (w <= 0) return;
+
+            int trackW = w - padL - padR;
+            float left = padL;
+            if (trackW <= 0) {
+                left = 0f;
+                trackW = w;
+            }
+
+            float frac = (x - left) / (float) trackW;
+            if (frac < 0f) frac = 0f;
+            else if (frac > 1f) frac = 1f;
+
+            visualFraction = frac;
+            int targetVol = Math.round(frac * maxVol);
+            if (targetVol < 0) targetVol = 0;
+            else if (targetVol > maxVol) targetVol = maxVol;
+
+            boolean changed = (targetVol != currentVol);
+            currentVol = targetVol;
+            invalidate();
+
+            if (listener != null && (changed || isFinal)) {
+                listener.onVolumeChanged(targetVol, isFinal);
+            }
+        }
+
+        private void lockParentTouch(boolean disallow) {
+            ViewParent p = getParent();
+            while (p != null) {
+                p.requestDisallowInterceptTouchEvent(disallow);
+                p = p.getParent();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            int availW = w - padL - padR;
+            int availH = h - padT - padB;
+            if (availW <= 0 || availH <= 0) return;
+
+            int drawH = (maxDrawHeight > 0) ? Math.min(availH, maxDrawHeight) : availH;
+            int top = padT + (availH - drawH) / 2;
+            int bottom = top + drawH;
+
+            if (progressDrawable != null) {
+                progressDrawable.setBounds(padL, top, padL + availW, bottom);
+                int level = Math.max(0, Math.min(10000, Math.round(visualFraction * 10000f)));
+                if (progressDrawable instanceof LayerDrawable) {
+                    Drawable prog = ((LayerDrawable) progressDrawable).findDrawableByLayerId(android.R.id.progress);
+                    if (prog != null) {
+                        prog.setLevel(level);
+                    } else {
+                        progressDrawable.setLevel(level);
+                    }
+                } else {
+                    progressDrawable.setLevel(level);
+                }
+                progressDrawable.draw(canvas);
+            } else {
+                float radius = drawH / 2f;
+                pillRect.set(padL, top, padL + availW, bottom);
+                canvas.drawRoundRect(pillRect, radius, radius, fallbackBgPaint);
+
+                clipPath.reset();
+                clipPath.addRoundRect(pillRect, radius, radius, Path.Direction.CW);
+                canvas.save();
+                canvas.clipPath(clipPath);
+                canvas.drawRect(padL, top, padL + (availW * visualFraction), bottom, fallbackFillPaint);
+                canvas.restore();
+            }
+        }
     }
 }

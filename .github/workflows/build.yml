@@ -22,11 +22,28 @@ jobs:
         with:
           gradle-version: 8.5
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Build Signed Release or Debug APK
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$SIGNING_KEY_BASE64" ]; then
+            echo "$SIGNING_KEY_BASE64" | tr -d '\n\r ' | base64 -d > /tmp/release.jks
+            export KEYSTORE_PATH=/tmp/release.jks
+            gradle assembleRelease --stacktrace
+            rm -f /tmp/release.jks
+            echo "APK_PATH=app/build/outputs/apk/release/app-release.apk" >> $GITHUB_ENV
+            echo "ARTIFACT_NAME=CPH2015-QSVolume-release" >> $GITHUB_ENV
+          else
+            gradle assembleDebug --stacktrace
+            echo "APK_PATH=app/build/outputs/apk/debug/app-debug.apk" >> $GITHUB_ENV
+            echo "ARTIFACT_NAME=CPH2015-QSVolume-debug" >> $GITHUB_ENV
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CPH2015-QSVolume-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ env.APK_PATH }}
