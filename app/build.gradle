@@ -9,7 +9,7 @@ android {
     defaultConfig {
         applicationId "com.anemia.qsvolume"
         minSdk 28
-        targetSdk 28
+        targetSdk 34
         versionCode 5
         versionName "1.5"
     }
