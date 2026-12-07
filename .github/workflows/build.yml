@@ -33,19 +33,19 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           VERSION_NAME=$(sed -n 's/.*versionName "\([^"]*\)".*/\1/p' app/build.gradle | head -n 1)
-          echo "RELEASE_TAG=v${VERSION_NAME}" >> $GITHUB_ENV
+          echo "RELEASE_TAG=v${VERSION_NAME}" >> "$GITHUB_ENV"
 
           if [ -n "$SIGNING_KEY_BASE64" ]; then
             echo "$SIGNING_KEY_BASE64" | tr -d '\n\r ' | base64 -d > /tmp/release.jks
             export KEYSTORE_PATH=/tmp/release.jks
             gradle assembleRelease --stacktrace
             rm -f /tmp/release.jks
-            echo "APK_PATH=app/build/outputs/apk/release/app-release.apk" >> $GITHUB_ENV
-            echo "ARTIFACT_NAME=CPH2015-QSVolume-release" >> $GITHUB_ENV
+            echo "APK_PATH=app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+            echo "ARTIFACT_NAME=CPH2015-QSVolume-release" >> "$GITHUB_ENV"
           else
             gradle assembleDebug --stacktrace
-            echo "APK_PATH=app/build/outputs/apk/debug/app-debug.apk" >> $GITHUB_ENV
-            echo "ARTIFACT_NAME=CPH2015-QSVolume-debug" >> $GITHUB_ENV
+            echo "APK_PATH=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+            echo "ARTIFACT_NAME=CPH2015-QSVolume-debug" >> "$GITHUB_ENV"
           fi
 
       - name: Upload APK Artifact
@@ -54,8 +54,8 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}
           path: ${{ env.APK_PATH }}
 
-      - name: Create Pre-release Only When ": release" Is in Commit Message
-        if: contains(github.event.head_commit.message, ': release')
+      - name: Create Pre-release on Commit Trigger
+        if: "github.event_name == 'push' && contains(github.event.head_commit.message, ': release')"
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
