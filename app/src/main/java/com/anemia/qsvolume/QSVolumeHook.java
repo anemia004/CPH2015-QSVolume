@@ -4,24 +4,27 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.graphics.Color;
+import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
+import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.RelativeLayout;
 import android.widget.SeekBar;
-
-import java.lang.reflect.Constructor;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -31,41 +34,28 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class QSVolumeHook implements IXposedHookLoadPackage {
 
-    private static final String TAG = "QSVolumeCPH2015: ";
+    private static final String TAG = "QSVolumeCPH2015";
+    private static final String LOG_PREFIX = "QSVolumeCPH2015: ";
     private static final String SYSUI_PKG = "com.android.systemui";
-    private static final String VOLUME_ROW_TAG = "qsvolume_native_row_v3";
-    private static final String VOLUME_SEEK_TAG = "qsvolume_native_seek_v3";
-    private static final String VOLUME_ICON_TAG = "qsvolume_native_icon_v3";
+    private static final String VOLUME_ROW_TAG = "qsvolume_row_v4";
+    private static final String VOLUME_SEEK_TAG = "qsvolume_seek_v4";
+    private static final String VOLUME_ICON_TAG = "qsvolume_icon_v4";
+    private static final String VOLUME_MUTE_TAG = "qsvolume_mute_v4";
 
     private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
     private static final String ACTION_STREAM_MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION";
     private static final String EXTRA_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE";
 
-    private static final String[] BRIGHTNESS_LAYOUT_CANDIDATES = new String[] {
-            "quick_settings_brightness_dialog",
-            "oppo_qs_brightness",
-            "color_qs_brightness",
-            "qs_brightness_dialog",
-            "qs_brightness_slider",
-            "status_bar_qs_brightness"
-    };
-
-    private static final String[] ICON_VOL_ON_CANDIDATES = new String[] {
-            "ic_volume_media",
-            "ic_audio_vol",
-            "oppo_ic_volume_media"
-    };
-
-    private static final String[] ICON_VOL_MUTE_CANDIDATES = new String[] {
-            "ic_volume_media_mute",
-            "ic_audio_vol_mute",
-            "oppo_ic_volume_media_mute"
-    };
-
     private int origBottomHeightPx = -1;
     private int origBrightnessTopPx = -1;
     private int origBrightnessHeightPx = -1;
     private int extraHeightPx = 0;
+    private int lastNonZeroVolume = 5;
+
+    private void logMsg(String msg) {
+        Log.i(TAG, msg);
+        XposedBridge.log(LOG_PREFIX + msg);
+    }
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
@@ -81,7 +71,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(qsContainerClass, "onFinishInflate", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    injectNativeVolumeRow((ViewGroup) param.thisObject);
+                    injectVolumeRow((ViewGroup) param.thisObject);
                 }
             });
 
@@ -118,11 +108,11 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             });
 
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "Hook init failed: " + t);
+            logMsg("Hook init failed: " + t);
         }
     }
 
-    private void injectNativeVolumeRow(final ViewGroup qsContainer) {
+    private void injectVolumeRow(final ViewGroup qsContainer) {
         if (qsContainer == null || qsContainer.findViewWithTag(VOLUME_ROW_TAG) != null) {
             return;
         }
@@ -133,30 +123,32 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
 
         int qsBottomId = res.getIdentifier("qs_bottom", "id", SYSUI_PKG);
         int qsBrightnessId = res.getIdentifier("qs_brightness", "id", SYSUI_PKG);
+        int sliderContainerId = res.getIdentifier("slider_container", "id", SYSUI_PKG);
         int sliderId = res.getIdentifier("slider", "id", SYSUI_PKG);
-        int brightnessIconId = res.getIdentifier("brightness_icon", "id", SYSUI_PKG);
 
         View qsBottomView = qsBottomId != 0 ? qsContainer.findViewById(qsBottomId) : null;
         View qsBrightnessView = qsBrightnessId != 0 ? qsContainer.findViewById(qsBrightnessId) : null;
         if (!(qsBottomView instanceof FrameLayout) || qsBrightnessView == null) {
-            XposedBridge.log(TAG + "Missing qs_bottom or qs_brightness");
+            logMsg("Missing qs_bottom or qs_brightness");
             return;
         }
 
         final FrameLayout qsBottom = (FrameLayout) qsBottomView;
         final AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         if (audioManager == null) {
+            logMsg("AudioManager unavailable");
             return;
         }
 
+        // Exact ColorOS 6 metrics verified from CPH2015 qs_open.xml (density=2.0)
         int defaultBottomH = dp(density, 61);      // 122px
-        int defaultBrightTop = dp(density, 21);    // 42px
+        int defaultBrightTop = dp(density, 21);    // 42px (clears qs_drag_handle_view [898..906])
         int defaultBrightH = dp(density, 40);      // 80px
-        int gapPx = dp(density, 6);                // 12px
+        int gapPx = dp(density, 6);                // 12px vertical gap between brightness & volume
 
-        ViewGroup.LayoutParams bBottomLp = qsBottom.getLayoutParams();
+        ViewGroup.LayoutParams bottomLp = qsBottom.getLayoutParams();
         if (origBottomHeightPx <= 0) {
-            origBottomHeightPx = (bBottomLp != null && bBottomLp.height > 0) ? bBottomLp.height : defaultBottomH;
+            origBottomHeightPx = (bottomLp != null && bottomLp.height > 0) ? bottomLp.height : defaultBottomH;
         }
 
         ViewGroup.LayoutParams brightLp = qsBrightnessView.getLayoutParams();
@@ -173,6 +165,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
 
         extraHeightPx = origBrightnessHeightPx + gapPx;
 
+        // Keep qs_brightness locked at its original top position inside qs_bottom
         if (brightLp instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) brightLp;
             flp.gravity = Gravity.TOP;
@@ -181,35 +174,110 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             qsBrightnessView.setLayoutParams(flp);
         }
 
-        View origSliderView = sliderId != 0 ? qsBrightnessView.findViewById(sliderId) : null;
-        View origIconView = brightnessIconId != 0 ? qsBrightnessView.findViewById(brightnessIconId) : null;
-        XposedBridge.log(TAG + "Classes: qsBottom=" + qsBottom.getClass().getName()
-                + " qsBright=" + qsBrightnessView.getClass().getName()
-                + " origSlider=" + (origSliderView != null ? origSliderView.getClass().getName() : "null"));
+        // Build clean standard Android hierarchy matching qs_brightness bounds pixel-for-pixel:
+        // Outer LinearLayout: [0,1032][720,1112]
+        final LinearLayout outerRow = new LinearLayout(context);
+        outerRow.setTag(VOLUME_ROW_TAG);
+        outerRow.setOrientation(LinearLayout.HORIZONTAL);
+        outerRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        ClonedRow cloned = tryInflateNativeBrightnessLayout(context, res, qsBottom, origIconView);
-        if (cloned == null) {
-            cloned = buildFallbackMatchingRow(context, density, origSliderView, origIconView);
+        // Inner RelativeLayout: [34,1032][686,1112] (matches brightness_slider [34..686])
+        final RelativeLayout innerRow = new RelativeLayout(context);
+        LinearLayout.LayoutParams innerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, origBrightnessHeightPx
+        );
+        innerLp.setMarginStart(dp(density, 17));   // 34px
+        innerLp.setMarginEnd(dp(density, 17));     // 34px
+        outerRow.addView(innerRow, innerLp);
+
+        // Right-side circular Mute/Unmute button: [588,1032][668,1112] (matches brightness_auto_icon [588..668])
+        final int muteBtnId = View.generateViewId();
+        final ImageButton muteButton = new ImageButton(context);
+        muteButton.setId(muteBtnId);
+        muteButton.setTag(VOLUME_MUTE_TAG);
+        muteButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        muteButton.setClickable(true);
+        muteButton.setFocusable(true);
+        muteButton.setContentDescription("Toggle media mute");
+        int btnPad = dp(density, 11);              // 22px padding -> 36px icon inside 80px circle
+        muteButton.setPadding(btnPad, btnPad, btnPad, btnPad);
+
+        RelativeLayout.LayoutParams muteLp = new RelativeLayout.LayoutParams(
+                origBrightnessHeightPx, origBrightnessHeightPx
+        );
+        muteLp.addRule(RelativeLayout.ALIGN_PARENT_END);
+        muteLp.addRule(RelativeLayout.CENTER_VERTICAL);
+        muteLp.setMarginEnd(dp(density, 9));       // 686 - 18 = 668, 668 - 80 = 588
+        innerRow.addView(muteButton, muteLp);
+
+        // Slider container: [34,1032][572,1112] (matches slider_container [34..572])
+        final FrameLayout sliderContainer = new FrameLayout(context);
+        View origSliderContainer = sliderContainerId != 0 ? qsBrightnessView.findViewById(sliderContainerId) : null;
+        if (origSliderContainer != null) {
+            if (origSliderContainer.getBackground() != null
+                    && origSliderContainer.getBackground().getConstantState() != null) {
+                sliderContainer.setBackground(
+                        origSliderContainer.getBackground().getConstantState().newDrawable().mutate()
+                );
+            }
+            sliderContainer.setPadding(
+                    origSliderContainer.getPaddingLeft(),
+                    origSliderContainer.getPaddingTop(),
+                    origSliderContainer.getPaddingRight(),
+                    origSliderContainer.getPaddingBottom()
+            );
         }
 
-        final View volumeRow = cloned.root;
-        final SeekBar volumeSeekBar = cloned.seekBar;
-        final ImageView volumeIcon = cloned.iconView;
-        final boolean clonedFromXml = cloned.fromXml;
+        RelativeLayout.LayoutParams scLp = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        );
+        scLp.addRule(RelativeLayout.START_OF, muteBtnId);
+        scLp.setMarginEnd(dp(density, 8));         // 588 - 16 = 572
+        innerRow.addView(sliderContainer, scLp);
 
-        volumeRow.setTag(VOLUME_ROW_TAG);
+        // Pure standard Android SeekBar: [52,1032][572,1112] (matches brightness slider [52..572])
+        final SeekBar volumeSeekBar = new SeekBar(context);
         volumeSeekBar.setTag(VOLUME_SEEK_TAG);
-        if (volumeIcon != null) {
-            volumeIcon.setTag(VOLUME_ICON_TAG);
+        volumeSeekBar.setContentDescription("Media volume");
+        volumeSeekBar.setEnabled(true);
+        volumeSeekBar.setClickable(true);
+        volumeSeekBar.setFocusable(true);
+
+        View origSliderView = sliderId != 0 ? qsBrightnessView.findViewById(sliderId) : null;
+        if (origSliderView instanceof SeekBar) {
+            cloneNativeSeekBarStyle((SeekBar) origSliderView, volumeSeekBar);
         }
 
+        FrameLayout.LayoutParams seekLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        );
+        seekLp.setMarginStart(dp(density, 9));     // 34 + 18 = 52
+        seekLp.gravity = Gravity.CENTER_VERTICAL;
+        sliderContainer.addView(volumeSeekBar, seekLp);
+
+        // Left speaker icon inside pill: [90,1057][120,1087] (30x30px, center X=105 matching brightness_icon [90..120])
+        final ImageView volumeIcon = new ImageView(context);
+        volumeIcon.setTag(VOLUME_ICON_TAG);
+        volumeIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        volumeIcon.setClickable(false);
+        volumeIcon.setFocusable(false);
+
+        int iconSizePx = dp(density, 15);          // 30px (exact match to brightness_icon 30x30)
+        RelativeLayout.LayoutParams iconLp = new RelativeLayout.LayoutParams(iconSizePx, iconSizePx);
+        iconLp.addRule(RelativeLayout.CENTER_VERTICAL);
+        iconLp.setMarginStart(dp(density, 28));    // 34 + 56 = 90..120 (center X = 105)
+        innerRow.addView(volumeIcon, iconLp);
+
+        // Wire live STREAM_MUSIC control
         final int maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
         final int initVol = getEffectiveMediaVolume(audioManager);
+        if (initVol > 0) {
+            lastNonZeroVolume = initVol;
+        }
 
         volumeSeekBar.setMax(maxVol);
         volumeSeekBar.setProgress(initVol);
-        volumeSeekBar.setContentDescription("Media volume");
-        updateVolumeIcon(context, res, volumeIcon, initVol);
+        updateVolumeVisuals(context, res, volumeIcon, muteButton, initVol);
 
         final boolean[] isUserDragging = new boolean[] { false };
         final int[] lastAppliedVol = new int[] { initVol };
@@ -218,7 +286,11 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
                 int action = event.getActionMasked();
-                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
+                if (action == MotionEvent.ACTION_DOWN) {
+                    isUserDragging[0] = true;
+                    disallowInterceptUpwards(v, true);
+                    logMsg("SEEK_TOUCH_DOWN x=" + event.getX());
+                } else if (action == MotionEvent.ACTION_MOVE) {
                     isUserDragging[0] = true;
                     disallowInterceptUpwards(v, true);
                 } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -232,10 +304,14 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         volumeSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                updateVolumeIcon(context, res, volumeIcon, progress);
+                if (progress > 0) {
+                    lastNonZeroVolume = progress;
+                }
+                updateVolumeVisuals(context, res, volumeIcon, muteButton, progress);
                 if (fromUser && progress != lastAppliedVol[0]) {
                     lastAppliedVol[0] = progress;
-                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, progress, 0);
+                    applyMediaVolume(audioManager, progress);
+                    logMsg("SLIDER_SET_VOL -> " + progress + "/" + maxVol);
                 }
             }
 
@@ -249,15 +325,43 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             public void onStopTrackingTouch(SeekBar seekBar) {
                 isUserDragging[0] = false;
                 disallowInterceptUpwards(seekBar, false);
+                int target = seekBar.getProgress();
+                if (target > 0) {
+                    lastNonZeroVolume = target;
+                }
+                lastAppliedVol[0] = target;
+                applyMediaVolume(audioManager, target);
                 int actual = getEffectiveMediaVolume(audioManager);
-                lastAppliedVol[0] = actual;
                 if (seekBar.getProgress() != actual) {
                     seekBar.setProgress(actual);
                 }
-                updateVolumeIcon(context, res, volumeIcon, actual);
+                updateVolumeVisuals(context, res, volumeIcon, muteButton, actual);
             }
         });
 
+        muteButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                int cur = getEffectiveMediaVolume(audioManager);
+                if (cur > 0) {
+                    lastNonZeroVolume = cur;
+                    lastAppliedVol[0] = 0;
+                    applyMediaVolume(audioManager, 0);
+                    volumeSeekBar.setProgress(0);
+                    updateVolumeVisuals(context, res, volumeIcon, muteButton, 0);
+                    logMsg("MUTE_TOGGLE -> muted (saved=" + lastNonZeroVolume + ")");
+                } else {
+                    int restore = (lastNonZeroVolume > 0) ? lastNonZeroVolume : Math.max(1, maxVol / 2);
+                    lastAppliedVol[0] = restore;
+                    applyMediaVolume(audioManager, restore);
+                    volumeSeekBar.setProgress(restore);
+                    updateVolumeVisuals(context, res, volumeIcon, muteButton, restore);
+                    logMsg("MUTE_TOGGLE -> restored=" + restore);
+                }
+            }
+        });
+
+        // Two-way sync with hardware volume buttons and mute state
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         final BroadcastReceiver volReceiver = new BroadcastReceiver() {
             @Override
@@ -270,6 +374,9 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                     int stream = intent.getIntExtra(EXTRA_STREAM_TYPE, -1);
                     if (stream == AudioManager.STREAM_MUSIC) {
                         final int newVol = getEffectiveMediaVolume(audioManager);
+                        if (newVol > 0) {
+                            lastNonZeroVolume = newVol;
+                        }
                         mainHandler.post(new Runnable() {
                             @Override
                             public void run() {
@@ -278,7 +385,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                                     if (volumeSeekBar.getProgress() != newVol) {
                                         volumeSeekBar.setProgress(newVol);
                                     }
-                                    updateVolumeIcon(context, res, volumeIcon, newVol);
+                                    updateVolumeVisuals(context, res, volumeIcon, muteButton, newVol);
                                 }
                             }
                         });
@@ -287,7 +394,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             }
         };
 
-        volumeRow.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+        outerRow.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             private boolean registered = false;
 
             @Override
@@ -300,11 +407,14 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                         context.registerReceiver(volReceiver, filter);
                         registered = true;
                         int latest = getEffectiveMediaVolume(audioManager);
+                        if (latest > 0) {
+                            lastNonZeroVolume = latest;
+                        }
                         lastAppliedVol[0] = latest;
                         volumeSeekBar.setProgress(latest);
-                        updateVolumeIcon(context, res, volumeIcon, latest);
+                        updateVolumeVisuals(context, res, volumeIcon, muteButton, latest);
                     } catch (Throwable t) {
-                        XposedBridge.log(TAG + "registerReceiver error: " + t);
+                        logMsg("registerReceiver error: " + t);
                     }
                 }
             }
@@ -321,152 +431,63 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             }
         });
 
-        FrameLayout.LayoutParams rowLp;
-        if (volumeRow.getLayoutParams() instanceof FrameLayout.LayoutParams) {
-            rowLp = (FrameLayout.LayoutParams) volumeRow.getLayoutParams();
-            rowLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
-            rowLp.height = origBrightnessHeightPx;
-        } else {
-            rowLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, origBrightnessHeightPx
-            );
-        }
+        FrameLayout.LayoutParams rowLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, origBrightnessHeightPx
+        );
         rowLp.gravity = Gravity.TOP;
         rowLp.topMargin = origBrightnessTopPx + origBrightnessHeightPx + gapPx;
 
-        qsBottom.addView(volumeRow, rowLp);
+        qsBottom.addView(outerRow, rowLp);
         ensureBottomHeight(qsContainer);
 
-        XposedBridge.log(TAG + "v3 Injected! fromXml=" + clonedFromXml
-                + " maxVol=" + maxVol
-                + " origBottomH=" + origBottomHeightPx
-                + " extraH=" + extraHeightPx);
+        logMsg("v4 Injected! maxVol=" + maxVol + " initVol=" + initVol
+                + " origBottomH=" + origBottomHeightPx + " extraH=" + extraHeightPx);
     }
 
-    private ClonedRow tryInflateNativeBrightnessLayout(
-            Context context, Resources res, ViewGroup parent, View origIconView) {
-        int sliderId = res.getIdentifier("slider", "id", SYSUI_PKG);
-        int iconId = res.getIdentifier("brightness_icon", "id", SYSUI_PKG);
-        int autoId = res.getIdentifier("brightness_auto_icon", "id", SYSUI_PKG);
-        int sliderContainerId = res.getIdentifier("slider_container", "id", SYSUI_PKG);
-
-        for (String layoutName : BRIGHTNESS_LAYOUT_CANDIDATES) {
-            int layoutId = res.getIdentifier(layoutName, "layout", SYSUI_PKG);
-            if (layoutId == 0) continue;
-
-            try {
-                View inflated = LayoutInflater.from(context).inflate(layoutId, parent, false);
-                View slider = sliderId != 0 ? inflated.findViewById(sliderId) : findFirstSeekBar(inflated);
-                if (!(slider instanceof SeekBar)) {
-                    continue;
-                }
-
-                ImageView icon = (iconId != 0 && inflated.findViewById(iconId) instanceof ImageView)
-                        ? (ImageView) inflated.findViewById(iconId) : null;
-                View autoBtn = autoId != 0 ? inflated.findViewById(autoId) : null;
-                View sliderContainer = sliderContainerId != 0 ? inflated.findViewById(sliderContainerId) : null;
-
-                if (autoBtn != null) {
-                    autoBtn.setVisibility(View.GONE);
-                }
-                if (sliderContainer != null && sliderContainer.getLayoutParams() instanceof RelativeLayout.LayoutParams) {
-                    RelativeLayout.LayoutParams scLp = (RelativeLayout.LayoutParams) sliderContainer.getLayoutParams();
-                    scLp.removeRule(RelativeLayout.START_OF);
-                    scLp.removeRule(RelativeLayout.LEFT_OF);
-                    scLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
-                    scLp.setMarginEnd(0);
-                    sliderContainer.setLayoutParams(scLp);
-                }
-
-                if (icon != null && origIconView instanceof ImageView) {
-                    ColorStateList tint = ((ImageView) origIconView).getImageTintList();
-                    if (tint != null) {
-                        icon.setImageTintList(tint);
-                    }
-                }
-
-                clearIdsRecursively(inflated);
-
-                XposedBridge.log(TAG + "Cloned native XML layout: " + layoutName);
-                return new ClonedRow(inflated, (SeekBar) slider, icon, true);
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + "Failed inflating " + layoutName + ": " + t);
-            }
+    private void cloneNativeSeekBarStyle(SeekBar src, SeekBar dst) {
+        Drawable pd = src.getProgressDrawable();
+        if (pd != null && pd.getConstantState() != null) {
+            dst.setProgressDrawable(pd.getConstantState().newDrawable().mutate());
         }
-        return null;
-    }
-
-    private ClonedRow buildFallbackMatchingRow(
-            Context context, float density, View origSliderView, View origIconView) {
-        int sideMarginPx = dp(density, 17);
-        int seekInsetPx = dp(density, 9);
-        int iconSizePx = dp(density, 15);
-        int iconStartPx = dp(density, 28);
-
-        RelativeLayout row = new RelativeLayout(context);
-        row.setPadding(sideMarginPx, 0, sideMarginPx, 0);
-
-        SeekBar seekBar = instantiateMatchingSeekBar(context, origSliderView);
-        if (origSliderView instanceof SeekBar) {
-            SeekBar bSeek = (SeekBar) origSliderView;
-            copyDrawableState(bSeek.getProgressDrawable(), seekBar, true);
-            copyDrawableState(bSeek.getThumb(), seekBar, false);
-            if (bSeek.getBackground() != null && bSeek.getBackground().getConstantState() != null) {
-                seekBar.setBackground(bSeek.getBackground().getConstantState().newDrawable().mutate());
-            }
-            seekBar.setPadding(
-                    bSeek.getPaddingLeft(), bSeek.getPaddingTop(),
-                    bSeek.getPaddingRight(), bSeek.getPaddingBottom()
-            );
-            seekBar.setSplitTrack(bSeek.getSplitTrack());
+        Drawable td = src.getThumb();
+        if (td != null && td.getConstantState() != null) {
+            dst.setThumb(td.getConstantState().newDrawable().mutate());
+        } else {
+            dst.setThumb(null);
+        }
+        Drawable bg = src.getBackground();
+        if (bg != null && bg.getConstantState() != null) {
+            dst.setBackground(bg.getConstantState().newDrawable().mutate());
+        } else {
+            dst.setBackground(null);
         }
 
-        RelativeLayout.LayoutParams seekLp = new RelativeLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        dst.setThumbOffset(src.getThumbOffset());
+        dst.setSplitTrack(src.getSplitTrack());
+        dst.setPadding(
+                src.getPaddingLeft(), src.getPaddingTop(),
+                src.getPaddingRight(), src.getPaddingBottom()
         );
-        seekLp.setMargins(seekInsetPx, 0, seekInsetPx, 0);
-        row.addView(seekBar, seekLp);
 
-        ImageView icon = new ImageView(context);
-        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        icon.setClickable(false);
-        icon.setFocusable(false);
-        if (origIconView instanceof ImageView) {
-            ColorStateList tint = ((ImageView) origIconView).getImageTintList();
-            if (tint != null) {
-                icon.setImageTintList(tint);
-            }
-        }
-        RelativeLayout.LayoutParams iconLp = new RelativeLayout.LayoutParams(iconSizePx, iconSizePx);
-        iconLp.addRule(RelativeLayout.CENTER_VERTICAL);
-        iconLp.leftMargin = iconStartPx;
-        row.addView(icon, iconLp);
-
-        return new ClonedRow(row, seekBar, icon, false);
-    }
-
-    private SeekBar instantiateMatchingSeekBar(Context context, View origSliderView) {
-        if (origSliderView instanceof SeekBar) {
+        // Copy Android 9 ProgressBar internal height/width bounds so thick pill drawable isn't squished
+        String[] pbFields = new String[] { "mMinHeight", "mMaxHeight", "mMinWidth", "mMaxWidth" };
+        for (String field : pbFields) {
             try {
-                Constructor<?> ctor = origSliderView.getClass().getConstructor(Context.class);
-                Object instance = ctor.newInstance(context);
-                if (instance instanceof SeekBar) {
-                    return (SeekBar) instance;
-                }
+                int val = XposedHelpers.getIntField(src, field);
+                XposedHelpers.setIntField(dst, field, val);
             } catch (Throwable ignored) {
             }
         }
-        return new SeekBar(context);
     }
 
-    private void copyDrawableState(Drawable src, SeekBar target, boolean isProgress) {
-        if (src != null && src.getConstantState() != null) {
-            Drawable copy = src.getConstantState().newDrawable().mutate();
-            if (isProgress) {
-                target.setProgressDrawable(copy);
-            } else {
-                target.setThumb(copy);
+    private void applyMediaVolume(AudioManager am, int targetVol) {
+        try {
+            if (targetVol > 0 && am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
             }
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0);
+        } catch (Throwable t) {
+            logMsg("applyMediaVolume error: " + t);
         }
     }
 
@@ -522,7 +543,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             try {
                 XposedHelpers.callMethod(qsContainer, "setMeasuredDimension", w, neededH);
             } catch (Throwable t) {
-                XposedBridge.log(TAG + "setMeasuredDimension error: " + t);
+                logMsg("setMeasuredDimension error: " + t);
             }
         }
     }
@@ -543,12 +564,20 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                 AudioManager am = (AudioManager) qsContainer.getContext().getSystemService(Context.AUDIO_SERVICE);
                 View seek = qsContainer.findViewWithTag(VOLUME_SEEK_TAG);
                 View icon = qsContainer.findViewWithTag(VOLUME_ICON_TAG);
+                View mute = qsContainer.findViewWithTag(VOLUME_MUTE_TAG);
                 if (am != null && seek instanceof SeekBar) {
                     int vol = getEffectiveMediaVolume(am);
-                    ((SeekBar) seek).setProgress(vol);
-                    if (icon instanceof ImageView) {
-                        updateVolumeIcon(qsContainer.getContext(), qsContainer.getResources(), (ImageView) icon, vol);
+                    if (vol > 0) {
+                        lastNonZeroVolume = vol;
                     }
+                    ((SeekBar) seek).setProgress(vol);
+                    updateVolumeVisuals(
+                            qsContainer.getContext(),
+                            qsContainer.getResources(),
+                            (icon instanceof ImageView) ? (ImageView) icon : null,
+                            (mute instanceof ImageButton) ? (ImageButton) mute : null,
+                            vol
+                    );
                 }
             }
             float alpha = Math.min(1f, Math.max(0f, (expansion - 0.25f) / 0.55f));
@@ -563,55 +592,52 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         return am.getStreamVolume(AudioManager.STREAM_MUSIC);
     }
 
-    private void updateVolumeIcon(Context context, Resources res, ImageView icon, int vol) {
-        if (icon == null) return;
-        String[] candidates = (vol <= 0) ? ICON_VOL_MUTE_CANDIDATES : ICON_VOL_ON_CANDIDATES;
-        int found = 0;
-        for (String name : candidates) {
-            int id = res.getIdentifier(name, "drawable", SYSUI_PKG);
-            if (id != 0) {
-                found = id;
-                break;
+    private int resolveAccentColor(Context context) {
+        try {
+            TypedValue tv = new TypedValue();
+            if (context.getTheme().resolveAttribute(android.R.attr.colorAccent, tv, true) && tv.data != 0) {
+                return tv.data;
             }
+        } catch (Throwable ignored) {
         }
-        if (found != 0) {
-            icon.setImageResource(found);
-        } else {
-            icon.setImageResource(vol <= 0
-                    ? android.R.drawable.ic_lock_silent_mode
-                    : android.R.drawable.ic_lock_silent_mode_off);
-            if (icon.getImageTintList() == null) {
-                icon.setColorFilter(Color.parseColor("#666666"));
-            }
-        }
+        return Color.parseColor("#10C569"); // ColorOS 6 default green accent
     }
 
-    private void clearIdsRecursively(View v) {
-        v.setId(View.NO_ID);
-        if (v instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) v;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                clearIdsRecursively(vg.getChildAt(i));
-            }
-        }
-    }
+    private void updateVolumeVisuals(Context context, Resources res, ImageView leftIcon, ImageButton muteBtn, int vol) {
+        boolean muted = (vol <= 0);
+        int iconOnId = res.getIdentifier("ic_volume_media", "drawable", SYSUI_PKG);
+        int iconMuteId = res.getIdentifier("ic_volume_media_mute", "drawable", SYSUI_PKG);
 
-    private SeekBar findFirstSeekBar(View v) {
-        if (v instanceof SeekBar) return (SeekBar) v;
-        if (v instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) v;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                SeekBar found = findFirstSeekBar(vg.getChildAt(i));
-                if (found != null) return found;
+        int activeRes = muted
+                ? (iconMuteId != 0 ? iconMuteId : android.R.drawable.ic_lock_silent_mode)
+                : (iconOnId != 0 ? iconOnId : android.R.drawable.ic_lock_silent_mode_off);
+
+        if (leftIcon != null) {
+            leftIcon.setImageResource(activeRes);
+            leftIcon.setColorFilter(Color.parseColor("#555555"), PorterDuff.Mode.SRC_IN);
+        }
+
+        if (muteBtn != null) {
+            GradientDrawable circle = new GradientDrawable();
+            circle.setShape(GradientDrawable.OVAL);
+            if (muted) {
+                circle.setColor(resolveAccentColor(context));
+                muteBtn.setBackground(circle);
+                muteBtn.setImageResource(iconMuteId != 0 ? iconMuteId : android.R.drawable.ic_lock_silent_mode);
+                muteBtn.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+            } else {
+                circle.setColor(Color.parseColor("#24808080"));
+                muteBtn.setBackground(circle);
+                muteBtn.setImageResource(iconOnId != 0 ? iconOnId : android.R.drawable.ic_lock_silent_mode_off);
+                muteBtn.setColorFilter(Color.parseColor("#555555"), PorterDuff.Mode.SRC_IN);
             }
         }
-        return null;
     }
 
     private void disallowInterceptUpwards(View v, boolean disallow) {
         ViewGroup parent = (v.getParent() instanceof ViewGroup) ? (ViewGroup) v.getParent() : null;
         int depth = 0;
-        while (parent != null && depth < 5) {
+        while (parent != null && depth < 6) {
             parent.requestDisallowInterceptTouchEvent(disallow);
             parent = (parent.getParent() instanceof ViewGroup) ? (ViewGroup) parent.getParent() : null;
             depth++;
@@ -620,19 +646,5 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
 
     private int dp(float density, int dpValue) {
         return Math.round(dpValue * density);
-    }
-
-    private static final class ClonedRow {
-        final View root;
-        final SeekBar seekBar;
-        final ImageView iconView;
-        final boolean fromXml;
-
-        ClonedRow(View root, SeekBar seekBar, ImageView iconView, boolean fromXml) {
-            this.root = root;
-            this.seekBar = seekBar;
-            this.iconView = iconView;
-            this.fromXml = fromXml;
-        }
     }
 }
