@@ -3,7 +3,6 @@ name: Build QS Volume Xposed APK
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
   workflow_dispatch:
 
 permissions:
@@ -33,6 +32,9 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          VERSION_NAME=$(sed -n 's/.*versionName "\([^"]*\)".*/\1/p' app/build.gradle | head -n 1)
+          echo "RELEASE_TAG=v${VERSION_NAME}" >> $GITHUB_ENV
+
           if [ -n "$SIGNING_KEY_BASE64" ]; then
             echo "$SIGNING_KEY_BASE64" | tr -d '\n\r ' | base64 -d > /tmp/release.jks
             export KEYSTORE_PATH=/tmp/release.jks
@@ -52,12 +54,13 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}
           path: ${{ env.APK_PATH }}
 
-      - name: Create Pre-release Only When ": release" Is in Tag
-        if: startsWith(github.ref, 'refs/tags/') && contains(github.ref, ': release')
+      - name: Create Pre-release Only When ": release" Is in Commit Message
+        if: contains(github.event.head_commit.message, ': release')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: CPH2015 QSVolume ${{ env.RELEASE_TAG }}
           files: ${{ env.APK_PATH }}
-          name: CPH2015 QSVolume ${{ github.ref_name }}
           prerelease: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
